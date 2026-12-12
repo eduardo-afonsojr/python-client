@@ -19,7 +19,7 @@ import subprocess as sp
 import sys
 import time
 from collections.abc import Callable
-from ipaddress import AddressValueError, IPv6Address
+from ipaddress import IPv6Address, ip_address
 from typing import Any
 
 from selenium.webdriver.remote.remote_connection import urllib3
@@ -325,11 +325,16 @@ def _make_status_path(args: list[str]) -> str:
 def _make_server_url(args: list[str]) -> str:
     host = _parse_host(args)
     try:
-        IPv6Address(host)
-    except AddressValueError:
+        address = ip_address(host)
+    except ValueError:
         pass
     else:
-        host = f'[{host}]'
+        if address.is_unspecified:
+            # A server listening on all interfaces (0.0.0.0 or ::) answers on the loopback address,
+            # while Windows refuses a connection to the unspecified address itself
+            host = '::1' if isinstance(address, IPv6Address) else '127.0.0.1'
+        if isinstance(address, IPv6Address):
+            host = f'[{host}]'
     return f'{_parse_protocol(args)}://{host}:{_parse_port(args)}{_make_status_path(args)}'
 
 
