@@ -15,6 +15,7 @@
 import copy
 import inspect
 import threading
+import weakref
 from collections.abc import Callable, Generator
 from ipaddress import AddressValueError, IPv6Address
 from typing import TYPE_CHECKING, Any
@@ -193,6 +194,11 @@ class ExtensionBase:
     def add_command(self) -> tuple[str, str]:
         """
         Expected to define the pair of HTTP method and its URL.
+
+        The pair is registered under the method name in a table that every driver of the
+        process shares, and delete_extensions() leaves it there. So when extensions use the
+        same method name with a different HTTP method or URL, every driver sends that command
+        with the pair registered last.
         """
         raise NotImplementedError()
 
@@ -242,8 +248,10 @@ class _PropertyExtension:
     def __init__(self, replaced: Any) -> None:
         # What the WebDriver class itself had under that name, if anything
         self.replaced = replaced
-        # The drivers that added one, in order. The method of the last one is on the class.
-        self.methods: list[tuple[WebDriver, Callable[..., Any]]] = []
+        # The drivers that added one, in order, with the extension class they added. The method of
+        # the last one is on the class. The drivers are weak references, so that a driver dropped
+        # without quit() is not kept alive, unless its method is the one on the class.
+        self.drivers: list[tuple[weakref.ref[WebDriver], type[ExtensionBase]]] = []
 
 
 # By the name of the property
@@ -331,34 +339,7 @@ class WebDriver(
         # Extensions added to this driver only
         self._instance_extension_names: set[str] = set()
         for extension in self._extensions:
-            instance = extension(self.execute)
-            method_name = instance.method_name()
-            if hasattr(type(self), method_name):
-                logger.debug(f"Overriding the method '{method_name}'")
-
-            with _property_extensions_lock:
-                is_property = method_name in _property_extensions or isinstance(
-                    inspect.getattr_static(type(self), method_name, None), property
-                )
-                if is_property:
-                    # An instance attribute cannot shadow a property, so replace it on the class,
-                    # as before. That replaces it for every driver, until each driver that added it
-                    # calls delete_extensions() or quit().
-                    self._add_property_extension(method_name, getattr(instance, method_name))
-            if not is_property:
-                if method_name in vars(self):
-                    # Such as 'session_id': the attribute of this driver stays as it is, as it did
-                    # when the method went on the class
-                    logger.warning(
-                        f"The driver already has an attribute named '{method_name}', so the extension method is not added"
-                    )
-                else:
-                    # Add the method to this driver only: on the class, it would call the session
-                    # of the driver created last, from every driver
-                    setattr(self, method_name, getattr(instance, method_name))
-                    self._instance_extension_names.add(method_name)
-            method, url_cmd = instance.add_command()
-            self.command_executor.add_command(method_name, method.upper(), url_cmd)
+            self._add_extension(extension)
 
     @classmethod
     def attach_to(
@@ -412,12 +393,43 @@ class WebDriver(
         finally:
             self._delete_property_extensions()
 
-    def _add_property_extension(self, name: str, method: Callable[..., Any]) -> None:
+    def _add_extension(self, extension: type['ExtensionBase']) -> None:
+        instance = extension(self.execute)
+        method_name = instance.method_name()
+        if hasattr(type(self), method_name):
+            logger.debug(f"Overriding the method '{method_name}'")
+
+        with _property_extensions_lock:
+            is_property = method_name in _property_extensions or isinstance(
+                inspect.getattr_static(type(self), method_name, None), property
+            )
+            if is_property:
+                # An instance attribute cannot shadow a property, so replace it on the class,
+                # as before. That replaces it for every driver, until each driver that added it
+                # calls delete_extensions() or quit().
+                self._add_property_extension(method_name, extension, getattr(instance, method_name))
+        if not is_property:
+            if method_name in vars(self) and method_name not in self._instance_extension_names:
+                # Such as 'session_id': the attribute of this driver stays as it is, as it did
+                # when the method went on the class
+                logger.warning(
+                    f"The driver already has an attribute named '{method_name}', so the extension method is not added"
+                )
+            else:
+                # Add the method to this driver only: on the class, it would call the session
+                # of the driver created last, from every driver. An earlier extension of this
+                # driver with the same name is replaced, as its command is below: the last one wins.
+                setattr(self, method_name, getattr(instance, method_name))
+                self._instance_extension_names.add(method_name)
+        method, url_cmd = instance.add_command()
+        self.command_executor.add_command(method_name, method.upper(), url_cmd)
+
+    def _add_property_extension(self, name: str, extension_class: type['ExtensionBase'], method: Callable[..., Any]) -> None:
         with _property_extensions_lock:
             extension = _property_extensions.get(name)
             if extension is None:
                 extension = _property_extensions[name] = _PropertyExtension(vars(WebDriver).get(name))
-            extension.methods.append((self, method))
+            extension.drivers.append((weakref.ref(self), extension_class))
             setattr(WebDriver, name, method)
             self._class_extension_names.add(name)
 
@@ -431,10 +443,17 @@ class WebDriver(
     def _delete_property_extension(self, name: str) -> None:
         with _property_extensions_lock:
             extension = _property_extensions[name]
-            extension.methods = [(driver, method) for driver, method in extension.methods if driver is not self]
-            if extension.methods:
+            # The other drivers that still exist, held strongly while the method is set
+            others: list[tuple[weakref.ref[WebDriver], WebDriver, type[ExtensionBase]]] = []
+            for driver_ref, extension_class in extension.drivers:
+                driver = driver_ref()
+                if driver is not None and driver is not self:
+                    others.append((driver_ref, driver, extension_class))
+            extension.drivers = [(driver_ref, extension_class) for driver_ref, _, extension_class in others]
+            if others:
                 # Another driver still has one, so its method goes back on the class
-                setattr(WebDriver, name, extension.methods[-1][1])
+                _, driver, extension_class = others[-1]
+                setattr(WebDriver, name, getattr(extension_class(driver.execute), name))
                 return
             del _property_extensions[name]
             if extension.replaced is None:

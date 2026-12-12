@@ -908,6 +908,71 @@ class TestWebDriverWebDriver:
         assert isinstance(inspect.getattr_static(WebDriver, 'contexts'), property)
 
     @httpretty.activate
+    def test_a_property_extension_does_not_keep_a_driver_dropped_without_quit(self):
+        class ContextsCommand(ExtensionBase):
+            def method_name(self):
+                return 'contexts'
+
+            def contexts(self):
+                return self.execute()['value']
+
+            def add_command(self):
+                return 'get', '/session/$sessionId/custom/contexts'
+
+        httpretty.register_uri(
+            httpretty.GET,
+            appium_command('/session/kept/custom/contexts'),
+            body=json.dumps({'value': ['kept']}),
+        )
+        dropped = WebDriver.attach_to('dropped', SERVER_URL_BASE, extensions=[ContextsCommand])
+        dropped_ref = weakref.ref(dropped)
+        kept = WebDriver.attach_to('kept', SERVER_URL_BASE, extensions=[ContextsCommand])
+        del dropped
+        try:
+            gc.collect()
+            assert dropped_ref() is None
+            assert kept.contexts() == ['kept']
+        finally:
+            kept.delete_extensions()
+        # The dropped driver never deleted its extension, and the property is back
+        assert isinstance(inspect.getattr_static(WebDriver, 'contexts'), property)
+
+    @httpretty.activate
+    def test_the_last_extension_with_a_method_name_wins(self):
+        class FirstCommand(ExtensionBase):
+            def method_name(self):
+                return 'test_command'
+
+            def test_command(self):
+                return f'first method, {self.execute()["value"]}'
+
+            def add_command(self):
+                return 'get', '/session/$sessionId/first/url'
+
+        class SecondCommand(ExtensionBase):
+            def method_name(self):
+                return 'test_command'
+
+            def test_command(self):
+                return f'second method, {self.execute()["value"]}'
+
+            def add_command(self):
+                return 'get', '/session/$sessionId/second/url'
+
+        for path in ('first', 'second'):
+            httpretty.register_uri(
+                httpretty.GET,
+                appium_command(f'/session/session-id/{path}/url'),
+                body=json.dumps({'value': f'{path} url'}),
+            )
+        driver = WebDriver.attach_to('session-id', SERVER_URL_BASE, extensions=[FirstCommand, SecondCommand])
+        try:
+            assert driver.test_command() == 'second method, second url'
+        finally:
+            driver.delete_extensions()
+        assert not hasattr(driver, 'test_command')
+
+    @httpretty.activate
     def test_add_command_named_after_an_attribute_of_the_driver_keeps_the_attribute(self):
         class SessionIdCommand(ExtensionBase):
             def method_name(self):
